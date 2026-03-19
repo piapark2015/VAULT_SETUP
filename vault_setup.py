@@ -34,6 +34,10 @@ class VaultSetup:
         self.os_type = platform.system().lower()
         self.vault_config_path = "vault-config.hcl"
         self.keys_file = "vault_keys.txt"
+        self.db_host = "localhost"
+        self.db_port = 5432
+        self.db_admin_user = "postgres"
+        self.db_admin_password = None
         self.db_user = "vault"
         self.db_name = "vault"
         self.db_password = None
@@ -41,10 +45,10 @@ class VaultSetup:
         self.vault_installed = False
         self.postgres_installed = False
         self.vault_process = None
-        self.key_shares = 1
-        self.key_threshold = 1
-        self.recovery_shares = 0
-        self.recovery_threshold = 0
+        self.key_shares = 5
+        self.key_threshold = 3
+        self.recovery_shares = 5
+        self.recovery_threshold = 3
 
     def run_command(self, cmd, shell=False, capture_output=True, text=True, check=False):
         """Cross-platform command runner"""
@@ -78,6 +82,45 @@ class VaultSetup:
                 print("✗ PostgreSQL not installed")
                 return False
 
+    def check_postgresql_running(self):
+        """Check if PostgreSQL server is running"""
+        print("\n🔍 Checking PostgreSQL service status...")
+        if self.os_type == "windows":
+            # Check if PostgreSQL process is running on Windows
+            try:
+                result = self.run_command(["tasklist", "/FI", "IMAGENAME eq postgres.exe"], check=False)
+                if result.returncode == 0 and "postgres.exe" in result.stdout:
+                    print("✓ PostgreSQL service is running")
+                    return True
+                else:
+                    print("✗ PostgreSQL service is NOT running")
+                    print("  Please start PostgreSQL manually or use Services manager")
+                    return False
+            except Exception as e:
+                print(f"✗ Error checking PostgreSQL status: {e}")
+                return False
+        else:
+            # Check using systemctl on Linux
+            try:
+                result = self.run_command(["systemctl", "is-active", "postgresql"], check=False)
+                if result.returncode == 0:
+                    print("✓ PostgreSQL service is running")
+                    return True
+                else:
+                    print("⚠️  PostgreSQL service is NOT running")
+                    print("  Attempting to start PostgreSQL...")
+                    start_result = self.run_command(["sudo", "systemctl", "start", "postgresql"], check=False)
+                    if start_result.returncode == 0:
+                        print("✓ PostgreSQL service started successfully")
+                        return True
+                    else:
+                        print("✗ Failed to start PostgreSQL service")
+                        print("  Please start PostgreSQL manually: sudo systemctl start postgresql")
+                        return False
+            except Exception as e:
+                print(f"✗ Error checking PostgreSQL status: {e}")
+                return False
+
     def install_postgresql(self):
         """Install PostgreSQL"""
         print("\n📦 Installing PostgreSQL...")
@@ -102,10 +145,49 @@ class VaultSetup:
 
     def get_db_config(self):
         """Get database configuration"""
+        print("\n⚙️  PostgreSQL Connection Configuration")
+        print("-" * 40)
+
+        # Get PostgreSQL host
+        db_host_input = input(f"Enter PostgreSQL host (default: {self.db_host}): ").strip()
+        if db_host_input:
+            self.db_host = db_host_input
+
+        # Get PostgreSQL port
+        while True:
+            db_port_input = input(f"Enter PostgreSQL port (default: {self.db_port}): ").strip()
+            if not db_port_input:
+                break
+            try:
+                port = int(db_port_input)
+                if port < 1 or port > 65535:
+                    print("✗ Port must be between 1 and 65535.")
+                    continue
+                self.db_port = port
+                break
+            except ValueError:
+                print("✗ Invalid port number.")
+
+        # Get PostgreSQL admin user
+        db_admin_input = input(f"Enter PostgreSQL admin user (default: {self.db_admin_user}): ").strip()
+        if db_admin_input:
+            self.db_admin_user = db_admin_input
+
+        # Get PostgreSQL admin password
+        while True:
+            self.db_admin_password = getpass(f"Enter PostgreSQL '{self.db_admin_user}' password: ")
+            if not self.db_admin_password:
+                print("✗ Password cannot be empty.")
+                continue
+            confirm = getpass("Confirm password: ")
+            if self.db_admin_password == confirm:
+                break
+            print("✗ Passwords do not match.")
+
         print("\n⚙️  Vault Database Configuration")
         print("-" * 40)
 
-        # Get password
+        # Get password for vault user
         while True:
             self.db_password = getpass("Enter PostgreSQL password for vault user: ")
             if not self.db_password:
@@ -128,11 +210,13 @@ class VaultSetup:
             if new_name:
                 self.db_name = new_name
 
-        print(f"\n📝 Configuration:")
-        print(f"  User: {self.db_user}")
-        print(f"  Database: {self.db_name}")
+        print(f"\n📝 Configuration Summary:")
+        print(f"  PostgreSQL Host: {self.db_host}")
+        print(f"  PostgreSQL Port: {self.db_port}")
+        print(f"  PostgreSQL Admin User: {self.db_admin_user}")
+        print(f"  Vault DB User: {self.db_user}")
+        print(f"  Vault Database: {self.db_name}")
         print(f"  Vault Address: {self.vault_addr}")
-        print(f"  Password: {'*' * len(self.db_password)}")
 
     def get_vault_init_config(self):
         """Get Vault initialization configuration (shares/thresholds)"""
@@ -217,8 +301,8 @@ class VaultSetup:
         """Check if database exists"""
         try:
             env = os.environ.copy()
-            env['PGPASSWORD'] = self.db_password or "temp"
-            cmd = ["psql", "-h", "localhost", "-U", "postgres", "-d", "postgres", "-t", "-c", f"SELECT 1 FROM pg_database WHERE datname = '{self.db_name}';"]
+            env['PGPASSWORD'] = self.db_admin_password or "temp"
+            cmd = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-t", "-c", f"SELECT 1 FROM pg_database WHERE datname = '{self.db_name}';"]
             result = self.run_command(cmd, env=env, check=False)
             return "1" in result.stdout
         except:
@@ -229,18 +313,18 @@ class VaultSetup:
         print("\n🔧 Setting up Vault database...")
         try:
             env = os.environ.copy()
-            env['PGPASSWORD'] = self.db_password
+            env['PGPASSWORD'] = self.db_admin_password
 
             # Create user if not exists
-            cmd_user = ["psql", "-h", "localhost", "-U", "postgres", "-d", "postgres", "-c", f"CREATE USER {self.db_user} WITH PASSWORD '{self.db_password}';"]
+            cmd_user = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"CREATE USER {self.db_user} WITH PASSWORD '{self.db_password}';"]
             self.run_command(cmd_user, env=env, check=False)  # Ignore if user exists
 
             # Create database
-            cmd_db = ["psql", "-h", "localhost", "-U", "postgres", "-d", "postgres", "-c", f"CREATE DATABASE {self.db_name} OWNER {self.db_user};"]
+            cmd_db = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"CREATE DATABASE {self.db_name} OWNER {self.db_user};"]
             self.run_command(cmd_db, env=env, check=True)
 
             # Grant privileges
-            cmd_priv = ["psql", "-h", "localhost", "-U", "postgres", "-d", "postgres", "-c", f"GRANT ALL PRIVILEGES ON DATABASE {self.db_name} TO {self.db_user};"]
+            cmd_priv = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"GRANT ALL PRIVILEGES ON DATABASE {self.db_name} TO {self.db_user};"]
             self.run_command(cmd_priv, env=env, check=True)
 
             print("✓ Vault database setup complete")
@@ -285,7 +369,7 @@ class VaultSetup:
     def create_vault_config(self):
         """Create Vault configuration file"""
         config_content = f'''storage "postgresql" {{
-  connection_url = "postgresql://{self.db_user}:{self.db_password}@localhost:5432/{self.db_name}?sslmode=disable"
+  connection_url = "postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}?sslmode=disable"
 }}
 
 listener "tcp" {{
@@ -393,16 +477,16 @@ ui = true
         print("=" * 50)
         print("\n1) Backup the Vault PostgreSQL database (store this file securely):")
         print("   # Linux/macOS")
-        print("   PGPASSWORD=<postgres_password> pg_dump -h localhost -U postgres -Fc -f vault_db_backup.dump {}".format(self.db_name))
+        print("   PGPASSWORD=<postgres_password> pg_dump -h {} -p {} -U {} -Fc -f vault_db_backup.dump {}".format(self.db_host, self.db_port, self.db_admin_user, self.db_name))
         print("   # Windows (PowerShell)")
-        print("   $env:PGPASSWORD='<postgres_password>'; pg_dump -h localhost -U postgres -Fc -f vault_db_backup.dump {}".format(self.db_name))
+        print("   $env:PGPASSWORD='<postgres_password>'; pg_dump -h {} -p {} -U {} -Fc -f vault_db_backup.dump {}".format(self.db_host, self.db_port, self.db_admin_user, self.db_name))
         print("")
         print("2) Restore the Vault PostgreSQL database from backup:")
         print("   # Stop Vault before restoring")
         print("   # If the database already exists, you can drop it first:")
-        print("   dropdb -h localhost -U postgres {}".format(self.db_name))
-        print("   createdb -h localhost -U postgres {}".format(self.db_name))
-        print("   pg_restore -h localhost -U postgres -d {} -v vault_db_backup.dump".format(self.db_name))
+        print("   dropdb -h {} -p {} -U {} {}".format(self.db_host, self.db_port, self.db_admin_user, self.db_name))
+        print("   createdb -h {} -p {} -U {} {}".format(self.db_host, self.db_port, self.db_admin_user, self.db_name))
+        print("   pg_restore -h {} -p {} -U {} -d {} -v vault_db_backup.dump".format(self.db_host, self.db_port, self.db_admin_user, self.db_name))
         print("")
         print("3) Vault metadata (root token + unseal keys):")
         print(f"   JSON format stored in: {self.keys_file}")
@@ -411,8 +495,36 @@ ui = true
         print("")
         print("4) Unseal Vault after restore or restart:")
         print("   vault operator unseal <key>")
+        print("   # Run this command {threshold} times (or until Vault unseals)".format(threshold=self.key_threshold))
+        print("   # Example (if threshold=3):")
+        print("   vault operator unseal <key1>")
+        print("   vault operator unseal <key2>")
+        print("   vault operator unseal <key3>")
         print("")
-        print("5) If you lose the unseal keys and cannot restore, you must restore from a Vault backup and/or rebuild from your last consistent state.")
+        
+        # Add recovery key instructions if recovery is enabled
+        if self.recovery_shares > 0:
+            print("5) EMERGENCY RECOVERY (if you lose unseal keys):")
+            print("   Use recovery keys with: vault operator recover")
+            print("   # Interactive mode:")
+            print("   vault operator recover")
+            print("   # When prompted, enter recovery keys one by one (need {} keys)".format(self.recovery_threshold))
+            print("")
+            print("   # Non-interactive mode:")
+            print("   vault operator recover -key=\"<recovery_key_1>\" -key=\"<recovery_key_2>\" ...")
+            print("")
+            print("   # Recovery key shares available: {}".format(self.recovery_shares))
+            print("   # Recovery key threshold: {}".format(self.recovery_threshold))
+            print("   # (Need {} out of {} recovery keys to unseal)".format(self.recovery_threshold, self.recovery_shares))
+            print("")
+            print("6) If you lose the unseal keys and cannot restore:")
+            print("   Use recovery keys: vault operator recover")
+            print("   Provide any {} of your {} recovery keys when prompted.".format(self.recovery_threshold, self.recovery_shares))
+        else:
+            print("5) If you lose the unseal keys and cannot restore:")
+            print("   ⚠️  No recovery keys were generated (recovery disabled).")
+            print("   You MUST restore from a Vault backup and/or rebuild from your last consistent state.")
+            print("   Without unseal keys or backups, data will be UNRECOVERABLE.")
 
     def run(self):
         """Main execution flow"""
@@ -431,6 +543,11 @@ ui = true
 
         # Get DB config
         self.get_db_config()
+
+        # Check if PostgreSQL is running
+        if not self.check_postgresql_running():
+            print("\n✗ PostgreSQL is not running. Cannot proceed with vault database setup.")
+            sys.exit(1)
 
         # Setup database
         if not self.setup_vault_database():

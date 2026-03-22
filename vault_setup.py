@@ -25,6 +25,7 @@ import os
 import platform
 import json
 import time
+import shlex
 from pathlib import Path
 from getpass import getpass
 
@@ -45,19 +46,69 @@ class VaultSetup:
         self.vault_installed = False
         self.postgres_installed = False
         self.vault_process = None
+        self.log_file = "vault_setup.log"
         self.key_shares = 5
         self.key_threshold = 3
         self.recovery_shares = 5
         self.recovery_threshold = 3
 
-    def run_command(self, cmd, shell=False, capture_output=True, text=True, check=False):
-        """Cross-platform command runner"""
+    def _format_command(self, cmd, shell):
+        if shell:
+            return cmd
+        if isinstance(cmd, (list, tuple)):
+            return " ".join(shlex.quote(str(part)) for part in cmd)
+        return str(cmd)
+
+    def _write_log(self, message):
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        full_message = f"[{timestamp}] {message}\n"
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(full_message)
+
+    def _log(self, message):
+        print(message)
         try:
-            result = subprocess.run(cmd, shell=shell, capture_output=capture_output, text=text, check=check)
+            self._write_log(message)
+        except Exception as e:
+            print(f"[LOG] could not write to log file {self.log_file}: {e}")
+
+    def run_command(self, cmd, shell=False, capture_output=True, text=True, check=False, env=None):
+        """Cross-platform command runner with debug logging"""
+        formatted_cmd = self._format_command(cmd, shell)
+        self._log(f"[CMD] {formatted_cmd} (shell={shell}, check={check})")
+        try:
+            result = subprocess.run(cmd, shell=shell, capture_output=capture_output, text=text, check=check, env=env)
+            self._log(f"[CMD] -> exit={result.returncode}")
+            if result.stdout:
+                self._log(f"[STDOUT] {result.stdout.strip()}")
+            if result.stderr:
+                self._log(f"[STDERR] {result.stderr.strip()}")
             return result
         except subprocess.CalledProcessError as e:
-            print(f"Command failed: {e}")
+            self._log(f"[CMD] failed: exit={e.returncode}")
+            if e.stdout:
+                self._log(f"[STDOUT] {e.stdout.strip()}")
+            if e.stderr:
+                self._log(f"[STDERR] {e.stderr.strip()}")
             return e
+        except FileNotFoundError as e:
+            self._log(f"[CMD] not found: {e}")
+            class MockResult:
+                def __init__(self, returncode, stdout='', stderr=''):
+                    self.returncode = returncode
+                    self.stdout = stdout
+                    self.stderr = stderr
+            return MockResult(127, '', str(e))
+
+    def _validate_sql_identifier(self, value, field_name):
+        if not value or not isinstance(value, str):
+            raise ValueError(f"Invalid {field_name}: must be a non-empty string")
+        if not value.replace("_", "").isalnum() or not (value[0].isalpha() or value[0] == "_"):
+            raise ValueError(f"Invalid {field_name}: {value}. Only letters, numbers, and underscores are allowed, and must start with a letter or underscore")
+        return value
+
+    def _quote_sql_string(self, value):
+        return value.replace("'", "''")
 
     def check_postgresql_installed(self):
         """Check if PostgreSQL is installed"""
@@ -300,31 +351,50 @@ class VaultSetup:
     def database_exists(self):
         """Check if database exists"""
         try:
+            self._validate_sql_identifier(self.db_name, "database name")
             env = os.environ.copy()
-            env['PGPASSWORD'] = self.db_admin_password or "temp"
-            cmd = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-t", "-c", f"SELECT 1 FROM pg_database WHERE datname = '{self.db_name}';"]
+            env['PGPASSWORD'] = self.db_admin_password or ""
+            cmd = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-tA", "-c", f"SELECT 1 FROM pg_database WHERE datname = '{self._quote_sql_string(self.db_name)}';"]
             result = self.run_command(cmd, env=env, check=False)
-            return "1" in result.stdout
-        except:
+            if result and hasattr(result, 'stdout'):
+                return result.stdout.strip() == "1"
+            return False
+        except Exception:
             return False
 
     def setup_vault_database(self):
         """Create Vault database and user"""
         print("\n🔧 Setting up Vault database...")
         try:
+            self._validate_sql_identifier(self.db_user, "vault DB user")
+            self._validate_sql_identifier(self.db_name, "vault DB name")
+
             env = os.environ.copy()
-            env['PGPASSWORD'] = self.db_admin_password
+            env['PGPASSWORD'] = self.db_admin_password or ""
 
             # Create user if not exists
-            cmd_user = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"CREATE USER {self.db_user} WITH PASSWORD '{self.db_password}';"]
-            self.run_command(cmd_user, env=env, check=False)  # Ignore if user exists
+            escaped_password = self._quote_sql_string(self.db_password)
+            cmd_user = [
+                "psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user,
+                "-d", "postgres", "-c",
+                f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{self._quote_sql_string(self.db_user)}') THEN CREATE ROLE {self._quote_sql_string(self.db_user)} LOGIN PASSWORD '{escaped_password}'; END IF; END $$;"
+            ]
+            self.run_command(cmd_user, env=env, check=True)
 
-            # Create database
-            cmd_db = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"CREATE DATABASE {self.db_name} OWNER {self.db_user};"]
+            # Create database if not exists
+            cmd_db = [
+                "psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user,
+                "-d", "postgres", "-c",
+                f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_database WHERE datname = '{self._quote_sql_string(self.db_name)}') THEN CREATE DATABASE {self._quote_sql_string(self.db_name)} OWNER {self._quote_sql_string(self.db_user)}; END IF; END $$;"
+            ]
             self.run_command(cmd_db, env=env, check=True)
 
             # Grant privileges
-            cmd_priv = ["psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user, "-d", "postgres", "-c", f"GRANT ALL PRIVILEGES ON DATABASE {self.db_name} TO {self.db_user};"]
+            cmd_priv = [
+                "psql", "-h", self.db_host, "-p", str(self.db_port), "-U", self.db_admin_user,
+                "-d", "postgres", "-c",
+                f"GRANT ALL PRIVILEGES ON DATABASE {self._quote_sql_string(self.db_name)} TO {self._quote_sql_string(self.db_user)};"
+            ]
             self.run_command(cmd_priv, env=env, check=True)
 
             print("✓ Vault database setup complete")
@@ -355,8 +425,8 @@ class VaultSetup:
         else:
             # Linux installation (example for Ubuntu)
             try:
-                self.run_command(["wget", "-O-", "https://apt.releases.hashicorp.com/gpg", "|", "sudo", "apt-key", "add", "-"], shell=True)
-                self.run_command(["sudo", "apt-add-repository", '"deb [arch=amd64] https://apt.releases.hashicorp.com $(lsb_release -cs) main"'], shell=True)
+                self.run_command("wget -qO- https://apt.releases.hashicorp.com/gpg | sudo apt-key add -", shell=True, check=True)
+                self.run_command("sudo apt-add-repository 'deb [arch=amd64] https://apt.releases.hashicorp.com $(lsb_release -cs) main'", shell=True, check=True)
                 self.run_command(["sudo", "apt-get", "update"], check=True)
                 self.run_command(["sudo", "apt-get", "install", "-y", "vault"], check=True)
                 print("✓ Vault installed")
